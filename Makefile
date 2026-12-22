@@ -1,8 +1,10 @@
 CC              ?= cc
 PREFIX          ?= /usr/local
+SRC_DIR         := src
 BUILD_DIR       := build
 PROTO_DIR       := protocols
-TARGET          := fast-crop
+BIN_NAME        := fast-crop
+TARGET          := $(BUILD_DIR)/$(BIN_NAME)
 
 PKGS            := libsystemd libpng wayland-client wayland-cursor
 PKG_CFLAGS      := $(shell pkg-config --cflags $(PKGS))
@@ -19,7 +21,7 @@ SYS_LAYER_XML   := /usr/share/wlr-protocols/unstable/wlr-layer-shell-unstable-v1
 LOCAL_LAYER_XML := $(PROTO_DIR)/wlr-layer-shell-unstable-v1.xml
 LAYER_SHELL_XML := $(if $(wildcard $(SYS_LAYER_XML)),$(SYS_LAYER_XML),$(LOCAL_LAYER_XML))
 
-CFLAGS          := -std=c11 -O2 -Wall -Wextra -Wpedantic -Wshadow -I$(BUILD_DIR) $(PKG_CFLAGS)
+CFLAGS          := -std=c11 -O2 -Wall -Wextra -Wpedantic -Wshadow -I$(SRC_DIR) -I$(BUILD_DIR) $(PKG_CFLAGS)
 PROTO_CFLAGS    := -std=c11 -O2 -I$(BUILD_DIR) $(PKG_CFLAGS)
 
 APP_SRCS        := main.c capture.c image.c overlay.c
@@ -59,7 +61,7 @@ $(BUILD_DIR)/wlr-layer-shell-unstable-v1-protocol.c: $(LAYER_SHELL_XML) | $(BUIL
 $(BUILD_DIR)/%-protocol.o: $(BUILD_DIR)/%-protocol.c $(PROTO_HDRS)
 	$(CC) $(PROTO_CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/%.o: %.c fast_crop.h $(PROTO_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c $(SRC_DIR)/fast_crop.h $(PROTO_HDRS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(TARGET): $(APP_OBJS) $(PROTO_OBJS)
@@ -68,7 +70,7 @@ $(TARGET): $(APP_OBJS) $(PROTO_OBJS)
 # KWin restricts ScreenShot2 to root-owned binaries paired with a root-owned
 # .desktop file in /usr/local/share/applications (not shadowed in ~/.local).
 install: $(TARGET)
-	install -Dm755 -o root -g root $(TARGET) $(PREFIX)/bin/$(TARGET)
+	install -Dm755 -o root -g root $(TARGET) $(PREFIX)/bin/$(BIN_NAME)
 	@if [ -f net.local.fast-crop.desktop ]; then \
 		install -Dm644 -o root -g root net.local.fast-crop.desktop \
 			$(PREFIX)/share/applications/net.local.fast-crop.desktop; \
@@ -76,4 +78,4 @@ install: $(TARGET)
 	@echo "Installed. Now run (without sudo): kbuildsycoca6 --noincremental"
 
 clean:
-	rm -rf $(BUILD_DIR) $(TARGET)
+	rm -rf $(BUILD_DIR)
