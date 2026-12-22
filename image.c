@@ -553,6 +553,33 @@ static int write_bgra_png_to_stream(FILE *output,
     return fflush(output) != 0;
 }
 
+static int pipe_bgra_to_clipboard(const uint32_t *pixels,
+                                  uint32_t width,
+                                  uint32_t height,
+                                  uint32_t stride_pixels) {
+    signal(SIGPIPE, SIG_IGN);
+    FILE *clipboard = popen(CLIPBOARD_COMMAND, "w");
+    if (!clipboard) {
+        perror("fast-crop: start clipboard command");
+        return 1;
+    }
+
+    int png_failed = write_bgra_png_to_stream(clipboard, pixels, width, height, stride_pixels);
+    int copy_status = pclose(clipboard);
+    if (png_failed || copy_status != 0) {
+        fprintf(stderr, "fast-crop: PNG encoding or clipboard copy failed\n");
+        return 1;
+    }
+    return 0;
+}
+
+int copy_image_to_clipboard(const MonitorImage *image) {
+    if (!image || !image->pixels || image->width == 0 || image->height == 0) {
+        return 1;
+    }
+    return pipe_bgra_to_clipboard(image->pixels, image->width, image->height, image->width);
+}
+
 int copy_selection_to_clipboard(const Monitor *monitors,
                                 size_t monitor_count,
                                 LogicalRect selection) {
@@ -589,23 +616,7 @@ int copy_selection_to_clipboard(const Monitor *monitors,
         png_stride_pixels = png_width;
     }
 
-    signal(SIGPIPE, SIG_IGN);
-    FILE *clipboard = popen(CLIPBOARD_COMMAND, "w");
-    if (!clipboard) {
-        perror("fast-crop: start clipboard command");
-        free(owned_canvas);
-        return 1;
-    }
-
-    int png_failed = write_bgra_png_to_stream(clipboard, png_pixels,
-                                              png_width, png_height,
-                                              png_stride_pixels);
-    int copy_status = pclose(clipboard);
+    int failed = pipe_bgra_to_clipboard(png_pixels, png_width, png_height, png_stride_pixels);
     free(owned_canvas);
-
-    if (png_failed || copy_status != 0) {
-        fprintf(stderr, "fast-crop: PNG encoding or clipboard copy failed\n");
-        return 1;
-    }
-    return 0;
+    return failed;
 }

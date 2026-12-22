@@ -128,7 +128,10 @@ static int read_capture_pixels(int pixels_fd, RawCapture *raw) {
     return 0;
 }
 
-static int start_monitor_capture(sd_bus *bus, const Monitor *monitor, PendingCapture *out) {
+static int start_capture_call(sd_bus *bus,
+                              const char *method,
+                              const char *screen_name,
+                              PendingCapture *out) {
     out->read_fd = -1;
     memset(&out->raw, 0, sizeof(out->raw));
 
@@ -142,18 +145,19 @@ static int start_monitor_capture(sd_bus *bus, const Monitor *monitor, PendingCap
     int status = sd_bus_message_new_method_call(
         bus, &request,
         KWIN_DBUS_SERVICE, KWIN_DBUS_PATH,
-        KWIN_DBUS_INTERFACE, KWIN_METHOD_CAPTURE_SCREEN);
+        KWIN_DBUS_INTERFACE, method);
 
-    if (status >= 0) status = sd_bus_message_append(request, "s", monitor->name);
+    if (status >= 0 && screen_name) status = sd_bus_message_append(request, "s", screen_name);
     if (status >= 0) status = sd_bus_message_open_container(request, SD_BUS_TYPE_ARRAY, "{sv}");
     if (status >= 0) status = append_bool_option(request, "native-resolution", 1);
     if (status >= 0) status = append_bool_option(request, "include-cursor", 0);
     if (status >= 0) status = sd_bus_message_close_container(request);
     if (status >= 0) status = sd_bus_message_append(request, "h", capture_pipe[1]);
 
+    const char *target = screen_name ? screen_name : "active";
     if (status < 0) {
-        fprintf(stderr, "fast-crop: build CaptureScreen request for %s: %s\n",
-                monitor->name, strerror(-status));
+        fprintf(stderr, "fast-crop: build %s request for %s: %s\n",
+                method, target, strerror(-status));
         close(capture_pipe[0]);
         close(capture_pipe[1]);
         sd_bus_message_unref(request);
@@ -167,8 +171,8 @@ static int start_monitor_capture(sd_bus *bus, const Monitor *monitor, PendingCap
     sd_bus_message_unref(request);
 
     if (status < 0) {
-        fprintf(stderr, "fast-crop: KWin CaptureScreen(%s) failed: %s\n",
-                monitor->name, error.message ? error.message : strerror(-status));
+        fprintf(stderr, "fast-crop: KWin %s(%s) failed: %s\n",
+                method, target, error.message ? error.message : strerror(-status));
         close(capture_pipe[0]);
         sd_bus_error_free(&error);
         return 1;
@@ -178,7 +182,7 @@ static int start_monitor_capture(sd_bus *bus, const Monitor *monitor, PendingCap
     sd_bus_message_unref(reply);
     if (status < 0) {
         fprintf(stderr, "fast-crop: parse KWin metadata for %s: %s\n",
-                monitor->name, strerror(-status));
+                target, strerror(-status));
         close(capture_pipe[0]);
         return 1;
     }
@@ -296,7 +300,7 @@ int capture_all_monitors(Monitor *monitors, size_t monitor_count, uint32_t *out_
     }
 
     for (size_t i = 0; i < monitor_count; i++) {
-        if (start_monitor_capture(bus, &monitors[i], &pending[i]) != 0) {
+        if (start_capture_call(bus, KWIN_METHOD_CAPTURE_SCREEN, monitors[i].name, &pending[i]) != 0) {
             for (size_t j = 0; j < i; j++) close(pending[j].read_fd);
             sd_bus_unref(bus);
             return 1;
@@ -324,4 +328,25 @@ int capture_all_monitors(Monitor *monitors, size_t monitor_count, uint32_t *out_
     }
 
     return 0;
+}
+
+int capture_active_window(MonitorImage *out_image) {
+    if (!out_image) return 1;
+
+    sd_bus *bus = NULL;
+    int status = sd_bus_default_user(&bus);
+    if (status < 0) {
+        fprintf(stderr, "fast-crop: connect session D-Bus: %s\n", strerror(-status));
+        return 1;
+    }
+
+    PendingCapture pending;
+    int rc = start_capture_call(bus, "CaptureActiveWindow", NULL, &pending);
+    sd_bus_unref(bus);
+    if (rc != 0) return 1;
+
+    rc = (read_capture_pixels(pending.read_fd, &pending.raw) != 0 ||
+          convert_raw_capture_to_monitor_image(&pending.raw, out_image) != 0);
+    free(pending.raw.pixels);
+    return rc;
 }
