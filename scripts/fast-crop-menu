@@ -8,6 +8,7 @@ else
     STATE_DIR="/tmp/fast-crop-$(id -u)"
 fi
 STATE_FILE="$STATE_DIR/state"
+ICON_DIR="$STATE_DIR/icons"
 
 RAPID=0
 SESSION_DIR=""
@@ -36,8 +37,32 @@ write_state() {
     mv -f -- "$tmp" "$STATE_FILE"
 }
 
+ensure_icons() {
+    mkdir -p -m 700 "$ICON_DIR"
+    if [[ ! -f "$ICON_DIR/bolt-off.svg" ]]; then
+        cat > "$ICON_DIR/bolt-off.svg" <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#d1d5db" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 10-12h-7l0-8z"/></svg>
+SVG
+    fi
+    if [[ ! -f "$ICON_DIR/bolt-on.svg" ]]; then
+        cat > "$ICON_DIR/bolt-on.svg" <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#5af78e" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 10-12h-7l0-8z"/></svg>
+SVG
+    fi
+    if [[ ! -f "$ICON_DIR/folder.svg" ]]; then
+        cat > "$ICON_DIR/folder.svg" <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#d1d5db" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z"/></svg>
+SVG
+    fi
+    if [[ ! -f "$ICON_DIR/folder-open.svg" ]]; then
+        cat > "$ICON_DIR/folder-open.svg" <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#d1d5db" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v1H7.5a2 2 0 0 0-1.9 1.4L3 19V7z"/><path d="M3 19h15.2a2 2 0 0 0 1.9-1.4l1.8-5.6A1.5 1.5 0 0 0 20.5 10H7.5a2 2 0 0 0-1.9 1.4L3 19z"/></svg>
+SVG
+    fi
+}
+
 menu_theme() {
-    local lines="$1" width="$2" show_input="$3" msg_color="$4"
+    local lines="$1" width="$2" show_input="$3"
     cat <<EOF
 * {
     font:             "Inter 14";
@@ -50,48 +75,55 @@ window {
     border-color:     #3daee9;
     border-radius:    10px;
     width:            ${width};
-    padding:          14px;
+    padding:          12px;
 }
-message {
+mainbox {
     border:           0px;
-    padding:          0px 4px 10px 4px;
-}
-textbox {
-    text-color:       ${msg_color};
-    horizontal-align: 0.5;
+    padding:          0px;
+    spacing:          10px;
+    background-color: transparent;
 }
 inputbar {
     enabled:          ${show_input};
-    spacing:          8px;
-    padding:          0px 0px 10px 0px;
-}
-prompt {
-    text-color:       #3daee9;
+    children:         [ "entry" ];
+    border:           0px;
+    padding:          0px;
+    background-color: transparent;
 }
 entry {
     background-color: #2b3b4a;
     border:           1px;
     border-color:     #3daee9;
-    border-radius:    6px;
-    padding:          6px 8px;
+    border-radius:    8px;
+    padding:          8px 12px;
     text-color:       #ffffff;
+    placeholder:      "Session folder...";
+    placeholder-color:#9ca3af;
 }
 listview {
     lines:            ${lines};
     columns:          1;
     spacing:          8px;
     border:           0px;
+    padding:          0px;
     scrollbar:        false;
 }
 element {
-    padding:          8px 12px;
+    orientation:      horizontal;
+    spacing:          12px;
+    padding:          10px 12px;
     border-radius:    8px;
     border:           1px;
     border-color:     transparent;
 }
+element-icon {
+    size:             20px;
+    vertical-align:   0.5;
+    background-color: transparent;
+}
 element-text {
     vertical-align:   0.5;
-    horizontal-align: 0.5;
+    horizontal-align: 0.0;
     text-color:       inherit;
 }
 element normal.normal {
@@ -131,15 +163,14 @@ select_folder() {
     (( lines > 8 )) && lines=8
 
     local theme
-    theme=$(menu_theme "$lines" "26%" "true" "#d1d5db")
+    theme=$(menu_theme "$lines" "24%" "true")
     pkill -x rofi 2>/dev/null || true
 
     local picked
     picked=$( { (( ${#folders[@]} > 0 )) && printf '%s\n' "${folders[@]}"; true; } | \
         rofi -dmenu \
         -theme-str "$theme" \
-        -mesg "Select or type session folder" \
-        -p "Folder" \
+        -p "" \
         -format 's' \
         -kb-accept-entry 'Return,KP_Enter' \
         -kb-cancel 'Escape') || return 0
@@ -156,32 +187,25 @@ select_folder() {
 }
 
 read_state
+ensure_icons
 
 if [[ "$RAPID" == "1" && -n "$SESSION_DIR" && -d "$SESSION_DIR" ]]; then
-    header="Rapid: ON ($(basename -- "$SESSION_DIR"))"
-    header_color="#5af78e"
-    toggle_label="Turn Rapid Capture OFF"
+    bolt_icon="$ICON_DIR/bolt-on.svg"
     rofi_active_args=(-a 0)
 else
     RAPID=0
-    header="Rapid: OFF"
-    header_color="#d1d5db"
-    toggle_label="Turn Rapid Capture ON"
+    bolt_icon="$ICON_DIR/bolt-off.svg"
     rofi_active_args=()
 fi
 
-actions=("$toggle_label" "Select / Create Folder")
-if [[ -n "$SESSION_DIR" && -d "$SESSION_DIR" ]]; then
-    actions+=("Open Session Folder")
-fi
-
-theme=$(menu_theme "${#actions[@]}" "24%" "false" "$header_color")
+theme=$(menu_theme 3 "20%" "false")
 pkill -x rofi 2>/dev/null || true
 
-choice=$(printf '%s\n' "${actions[@]}" | \
+choice=$(printf 'Rapid Capture\0icon\x1f%s\nSelect session folder\0icon\x1f%s\nOpen session folder\0icon\x1f%s\n' \
+    "$bolt_icon" "$ICON_DIR/folder.svg" "$ICON_DIR/folder-open.svg" | \
     rofi -dmenu \
+    -show-icons \
     -theme-str "$theme" \
-    -mesg "$header" \
     -p "" \
     ${rofi_active_args[@]+"${rofi_active_args[@]}"} \
     -format 's' \
@@ -192,23 +216,27 @@ choice=$(printf '%s\n' "${actions[@]}" | \
     -kb-cancel 'Escape') || exit 0
 
 case "$choice" in
-    "Turn Rapid Capture OFF")
-        write_state 0 "$SESSION_DIR"
-        notify "Rapid: OFF" ""
-        ;;
-    "Turn Rapid Capture ON")
-        if [[ -n "$SESSION_DIR" && -d "$SESSION_DIR" ]]; then
+    "Rapid Capture")
+        if [[ "$RAPID" == "1" ]]; then
+            write_state 0 "$SESSION_DIR"
+            notify "Rapid: OFF" ""
+        elif [[ -n "$SESSION_DIR" && -d "$SESSION_DIR" ]]; then
             write_state 1 "$SESSION_DIR"
             notify "Rapid: ON" "$(basename -- "$SESSION_DIR")"
         else
             select_folder
         fi
         ;;
-    "Select / Create Folder")
+    "Select session folder")
         select_folder
         ;;
-    "Open Session Folder")
-        xdg-open "$SESSION_DIR" >/dev/null 2>&1 &
+    "Open session folder")
+        target_dir="$SESSION_DIR"
+        if [[ -z "$target_dir" || ! -d "$target_dir" ]]; then
+            mkdir -p -- "$BASE_DIR"
+            target_dir="$BASE_DIR"
+        fi
+        xdg-open "$target_dir" >/dev/null 2>&1 &
         disown
         ;;
 esac
