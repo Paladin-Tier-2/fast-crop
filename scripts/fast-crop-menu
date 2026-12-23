@@ -173,7 +173,7 @@ select_folder() {
     (( lines > 8 )) && lines=8
 
     local theme
-    theme=$(menu_theme "$lines" "24%" "true")
+    theme=$(menu_theme "$lines" "360px" "true")
     pkill -x rofi 2>/dev/null || true
 
     local picked
@@ -208,7 +208,7 @@ else
     rofi_active_args=()
 fi
 
-theme=$(menu_theme 3 "20%" "false")
+theme=$(menu_theme 3 "310px" "false")
 pkill -x rofi 2>/dev/null || true
 
 choice=$(printf 'Rapid Capture\0icon\x1f%s\nSelect session folder\0icon\x1f%s\nOpen session folder\0icon\x1f%s\n' \
