@@ -299,15 +299,18 @@ int capture_all_monitors(Monitor *monitors, size_t monitor_count, uint32_t *out_
         pending[i].read_fd = -1;
     }
 
+    if (out_accent_color) {
+        // Resolve portal accent color before opening CaptureScreen pipes so a
+        // slow portal reply cannot hold compositor capture streams open.
+        *out_accent_color = read_system_accent_color(bus);
+    }
+
     for (size_t i = 0; i < monitor_count; i++) {
         if (start_capture_call(bus, KWIN_METHOD_CAPTURE_SCREEN, monitors[i].name, &pending[i]) != 0) {
             for (size_t j = 0; j < i; j++) close(pending[j].read_fd);
             sd_bus_unref(bus);
             return 1;
         }
-    }
-    if (out_accent_color) {
-        *out_accent_color = read_system_accent_color(bus);
     }
     sd_bus_unref(bus);
 

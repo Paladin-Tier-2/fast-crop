@@ -1,12 +1,17 @@
 #define _GNU_SOURCE
 #include "fast_crop.h"
 
+#include <errno.h>
 #include <limits.h>
 #include <linux/input-event-codes.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <wayland-client.h>
@@ -81,9 +86,41 @@ struct OverlaySession {
     double drag_end_y;
 
     bool running;
+    bool debug;
+    bool ever_had_input_focus;
+    bool has_kbd_focus;
+    uint64_t last_activity_ms;
     uint32_t border_color;
     OverlayResult result;
 };
+
+static volatile sig_atomic_t g_stop_requested = 0;
+
+static void handle_stop_signal(int sig) {
+    (void)sig;
+    g_stop_requested = 1;
+}
+
+static uint64_t monotonic_ms(void) {
+    struct timespec ts = {0};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static bool env_debug_enabled(void) {
+    const char *value = getenv("FAST_CROP_DEBUG");
+    return value && value[0] != '\0' && strcmp(value, "0") != 0;
+}
+
+static void debug_log(const OverlaySession *session, const char *fmt, ...) {
+    if (!session || !session->debug) return;
+    fprintf(stderr, "fast-crop[%llu]: ", (unsigned long long)monotonic_ms());
+    va_list args;
+    va_start(args, fmt);
+    vfprintf(stderr, fmt, args);
+    va_end(args);
+    fputc('\n', stderr);
+}
 
 static uint32_t min_u32(uint32_t a, uint32_t b) { return a < b ? a : b; }
 
@@ -280,8 +317,6 @@ static void schedule_redraw_for_drag(OverlaySession *session) {
 static void noop_registry_remove(void *d, struct wl_registry *r, uint32_t n) { (void)d; (void)r; (void)n; }
 static void noop_seat_name(void *d, struct wl_seat *s, const char *n) { (void)d; (void)s; (void)n; }
 static void noop_pointer_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) { (void)d; (void)p; (void)t; (void)a; (void)v; }
-static void noop_kbd_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf, struct wl_array *ks) { (void)d; (void)k; (void)s; (void)sf; (void)ks; }
-static void noop_kbd_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf) { (void)d; (void)k; (void)s; (void)sf; }
 static void noop_kbd_mods(void *d, struct wl_keyboard *k, uint32_t s, uint32_t a, uint32_t b, uint32_t c, uint32_t g) { (void)d; (void)k; (void)s; (void)a; (void)b; (void)c; (void)g; }
 static void noop_kbd_repeat(void *d, struct wl_keyboard *k, int32_t r, int32_t dl) { (void)d; (void)k; (void)r; (void)dl; }
 static void noop_output_geometry(void *d, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t sub, const char *mk, const char *md, int32_t tr) { (void)d; (void)o; (void)x; (void)y; (void)pw; (void)ph; (void)sub; (void)mk; (void)md; (void)tr; }
@@ -303,6 +338,8 @@ static void layer_surface_configure(void *data,
     om->surface_w = width > 0 ? (int32_t)width : om->logical_w;
     om->surface_h = height > 0 ? (int32_t)height : om->logical_h;
     om->configured = true;
+    debug_log(om->session, "layer configure %s serial=%u %ux%u -> %dx%d",
+              om->name, serial, width, height, om->surface_w, om->surface_h);
 
     if (!om->initial_frame_committed && om->buffers[0].wl_buffer) {
         ShmBuffer *initial = &om->buffers[0];
@@ -324,6 +361,7 @@ static void layer_surface_configure(void *data,
 static void layer_surface_closed(void *data, struct zwlr_layer_surface_v1 *ls) {
     (void)ls;
     OverlayMonitor *om = data;
+    debug_log(om->session, "layer closed %s", om->name);
     om->session->result = OVERLAY_CANCELLED;
     om->session->running = false;
 }
@@ -370,6 +408,9 @@ static void pointer_handle_enter(void *data, struct wl_pointer *p, uint32_t seri
     if (!om) return;
 
     session->pointer_output = om;
+    session->ever_had_input_focus = true;
+    session->last_activity_ms = monotonic_ms();
+    debug_log(session, "ptr enter %s serial=%u", om->name, serial);
     apply_crosshair_cursor(session, serial);
     update_global_cursor(session, om, sx, sy);
 }
@@ -379,6 +420,7 @@ static void pointer_handle_leave(void *data, struct wl_pointer *p, uint32_t seri
     (void)p; (void)serial;
     OverlaySession *session = data;
     if (session->pointer_output && session->pointer_output->surface == surface) {
+        debug_log(session, "ptr leave %s", session->pointer_output->name);
         session->pointer_output = NULL;
     }
 }
@@ -388,6 +430,7 @@ static void pointer_handle_motion(void *data, struct wl_pointer *p, uint32_t tim
     (void)p; (void)time;
     OverlaySession *session = data;
     if (!session->pointer_output) return;
+    session->last_activity_ms = monotonic_ms();
     update_global_cursor(session, session->pointer_output, sx, sy);
 }
 
@@ -395,6 +438,11 @@ static void pointer_handle_button(void *data, struct wl_pointer *p, uint32_t ser
                                   uint32_t time, uint32_t button, uint32_t state) {
     (void)p; (void)serial; (void)time;
     OverlaySession *session = data;
+    session->ever_had_input_focus = true;
+    session->last_activity_ms = monotonic_ms();
+    debug_log(session, "ptr button=%u state=%u ptr_out=%s dragging=%d",
+              button, state, session->pointer_output ? session->pointer_output->name : "none",
+              session->dragging ? 1 : 0);
 
     if (button == BTN_RIGHT && state == WL_POINTER_BUTTON_STATE_PRESSED) {
         session->result = OVERLAY_CANCELLED;
@@ -404,7 +452,14 @@ static void pointer_handle_button(void *data, struct wl_pointer *p, uint32_t ser
     if (button != BTN_LEFT) return;
 
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
-        if (!session->pointer_output) return;
+        // Cancel instead of trapping the user if the compositor delivered a
+        // click without a preceding wl_pointer.enter on any overlay output.
+        if (!session->pointer_output) {
+            fprintf(stderr, "fast-crop: left-click without pointer_output; cancelling\n");
+            session->result = OVERLAY_CANCELLED;
+            session->running = false;
+            return;
+        }
         session->dragging = true;
         session->drag_start_x = session->cursor_x;
         session->drag_start_y = session->cursor_y;
@@ -436,11 +491,33 @@ static void keyboard_handle_keymap(void *d, struct wl_keyboard *k,
     if (fd >= 0) close(fd);
 }
 
+static void keyboard_handle_enter(void *data, struct wl_keyboard *k, uint32_t serial,
+                                  struct wl_surface *surface, struct wl_array *keys) {
+    (void)k; (void)keys;
+    OverlaySession *session = data;
+    OverlayMonitor *om = find_output_by_surface(session, surface);
+    session->has_kbd_focus = true;
+    session->ever_had_input_focus = true;
+    session->last_activity_ms = monotonic_ms();
+    debug_log(session, "kbd enter %s serial=%u", om ? om->name : "unknown", serial);
+}
+
+static void keyboard_handle_leave(void *data, struct wl_keyboard *k, uint32_t serial,
+                                  struct wl_surface *surface) {
+    (void)k; (void)serial; (void)surface;
+    OverlaySession *session = data;
+    session->has_kbd_focus = false;
+    debug_log(session, "kbd leave");
+}
+
 static void keyboard_handle_key(void *data, struct wl_keyboard *k, uint32_t serial,
                                 uint32_t time, uint32_t key, uint32_t state) {
     (void)k; (void)serial; (void)time;
     OverlaySession *session = data;
-    if (state == WL_KEYBOARD_KEY_STATE_PRESSED && key == KEY_ESC) {
+    session->ever_had_input_focus = true;
+    session->last_activity_ms = monotonic_ms();
+    debug_log(session, "kbd key=%u state=%u", key, state);
+    if (state == WL_KEYBOARD_KEY_STATE_PRESSED && (key == KEY_ESC || key == KEY_Q)) {
         session->result = OVERLAY_CANCELLED;
         session->running = false;
     }
@@ -448,8 +525,8 @@ static void keyboard_handle_key(void *data, struct wl_keyboard *k, uint32_t seri
 
 static const struct wl_keyboard_listener keyboard_listener = {
     .keymap = keyboard_handle_keymap,
-    .enter = noop_kbd_enter,
-    .leave = noop_kbd_leave,
+    .enter = keyboard_handle_enter,
+    .leave = keyboard_handle_leave,
     .key = keyboard_handle_key,
     .modifiers = noop_kbd_mods,
     .repeat_info = noop_kbd_repeat
@@ -457,6 +534,7 @@ static const struct wl_keyboard_listener keyboard_listener = {
 
 static void seat_handle_capabilities(void *data, struct wl_seat *seat, uint32_t caps) {
     OverlaySession *session = data;
+    debug_log(session, "seat caps=0x%x", caps);
 
     bool has_ptr = (caps & WL_SEAT_CAPABILITY_POINTER) != 0;
     if (has_ptr && !session->pointer) {
@@ -465,6 +543,8 @@ static void seat_handle_capabilities(void *data, struct wl_seat *seat, uint32_t 
     } else if (!has_ptr && session->pointer) {
         wl_pointer_release(session->pointer);
         session->pointer = NULL;
+        session->pointer_output = NULL;
+        session->dragging = false;
     }
 
     bool has_kbd = (caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0;
@@ -474,6 +554,7 @@ static void seat_handle_capabilities(void *data, struct wl_seat *seat, uint32_t 
     } else if (!has_kbd && session->keyboard) {
         wl_keyboard_release(session->keyboard);
         session->keyboard = NULL;
+        session->has_kbd_focus = false;
     }
 }
 
@@ -685,6 +766,7 @@ int overlay_connect_and_discover(OverlaySession **out_session,
         perror("fast-crop: allocate overlay session");
         return 1;
     }
+    session->debug = env_debug_enabled();
 
     session->display = wl_display_connect(NULL);
     if (!session->display) {
@@ -768,6 +850,110 @@ int overlay_connect_and_discover(OverlaySession **out_session,
     return 0;
 }
 
+static int remaining_timeout_ms(const OverlaySession *session,
+                                uint64_t start_ms,
+                                uint64_t now_ms,
+                                bool *out_no_focus) {
+    uint64_t deadline_ms;
+    if (!session->ever_had_input_focus) {
+        deadline_ms = start_ms + OVERLAY_NO_FOCUS_TIMEOUT_MS;
+        *out_no_focus = true;
+    } else {
+        uint64_t base_ms = session->last_activity_ms >= start_ms ? session->last_activity_ms : start_ms;
+        deadline_ms = base_ms + OVERLAY_IDLE_TIMEOUT_MS;
+        *out_no_focus = false;
+    }
+    if (now_ms >= deadline_ms) return 0;
+    uint64_t delta = deadline_ms - now_ms;
+    return delta > (uint64_t)INT_MAX ? INT_MAX : (int)delta;
+}
+
+static void log_timeout_cancel(bool no_focus) {
+    if (no_focus) {
+        fprintf(stderr, "fast-crop: no pointer/keyboard focus within %u ms; cancelling\n",
+                OVERLAY_NO_FOCUS_TIMEOUT_MS);
+        return;
+    }
+    fprintf(stderr, "fast-crop: overlay idle for %u ms; cancelling\n",
+            OVERLAY_IDLE_TIMEOUT_MS);
+}
+
+// Guard the exclusive overlay event loop with ppoll() deadlines and masked
+// signal wakeup so lost compositor focus, stalled input, or SIGTERM always
+// unfreeze the desktop without a missed-signal race.
+static int run_overlay_event_loop(OverlaySession *session, const sigset_t *poll_mask) {
+    uint64_t start_ms = monotonic_ms();
+    if (session->last_activity_ms == 0) session->last_activity_ms = start_ms;
+
+    while (session->running) {
+        if (g_stop_requested) {
+            fprintf(stderr, "fast-crop: interrupted; cancelling overlay\n");
+            session->result = OVERLAY_CANCELLED;
+            return 0;
+        }
+
+        while (wl_display_prepare_read(session->display) != 0) {
+            if (wl_display_dispatch_pending(session->display) < 0) return -1;
+            if (!session->running) return 0;
+        }
+
+        bool need_pollout = false;
+        if (wl_display_flush(session->display) < 0) {
+            if (errno != EAGAIN) {
+                wl_display_cancel_read(session->display);
+                return -1;
+            }
+            need_pollout = true;
+        }
+
+        bool no_focus = false;
+        int timeout_ms = remaining_timeout_ms(session, start_ms, monotonic_ms(), &no_focus);
+        if (timeout_ms <= 0) {
+            wl_display_cancel_read(session->display);
+            log_timeout_cancel(no_focus);
+            session->result = OVERLAY_CANCELLED;
+            return 0;
+        }
+
+        struct pollfd pfd = {
+            .fd = wl_display_get_fd(session->display),
+            .events = (short)(POLLIN | (need_pollout ? POLLOUT : 0))
+        };
+        struct timespec ts = {
+            .tv_sec = timeout_ms / 1000,
+            .tv_nsec = (long)(timeout_ms % 1000) * 1000000L
+        };
+        int ready = ppoll(&pfd, 1, &ts, poll_mask);
+        if (ready < 0) {
+            int saved_errno = errno;
+            wl_display_cancel_read(session->display);
+            if (saved_errno == EINTR) continue;
+            return -1;
+        }
+        if (ready == 0) {
+            wl_display_cancel_read(session->display);
+            log_timeout_cancel(no_focus);
+            session->result = OVERLAY_CANCELLED;
+            return 0;
+        }
+
+        if (pfd.revents & POLLOUT) {
+            if (wl_display_flush(session->display) < 0 && errno != EAGAIN) {
+                wl_display_cancel_read(session->display);
+                return -1;
+            }
+        }
+        if (pfd.revents & POLLIN) {
+            if (wl_display_read_events(session->display) < 0) return -1;
+            if (wl_display_dispatch_pending(session->display) < 0) return -1;
+        } else {
+            wl_display_cancel_read(session->display);
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+        }
+    }
+    return 0;
+}
+
 OverlayResult overlay_freeze_and_select(OverlaySession *session,
                                         const Monitor *monitors,
                                         size_t monitor_count,
@@ -777,10 +963,15 @@ OverlayResult overlay_freeze_and_select(OverlaySession *session,
         return OVERLAY_FAILED;
     }
 
+    session->pointer_output = NULL;
     session->dragging = false;
     session->running = true;
+    session->ever_had_input_focus = false;
+    session->has_kbd_focus = false;
+    session->last_activity_ms = 0;
     session->border_color = border_color;
     session->result = OVERLAY_CANCELLED;
+    g_stop_requested = 0;
 
     setup_crosshair_cursor(session);
 
@@ -796,14 +987,36 @@ OverlayResult overlay_freeze_and_select(OverlaySession *session,
         return OVERLAY_FAILED;
     }
 
-    while (session->running) {
-        if (wl_display_dispatch(session->display) < 0) {
-            session->result = OVERLAY_FAILED;
-            break;
-        }
+    struct sigaction sa = {0};
+    sa.sa_handler = handle_stop_signal;
+    sigemptyset(&sa.sa_mask);
+    struct sigaction old_term, old_int, old_hup;
+    sigaction(SIGTERM, &sa, &old_term);
+    sigaction(SIGINT, &sa, &old_int);
+    sigaction(SIGHUP, &sa, &old_hup);
+
+    sigset_t block_set, orig_mask;
+    sigemptyset(&block_set);
+    sigaddset(&block_set, SIGTERM);
+    sigaddset(&block_set, SIGINT);
+    sigaddset(&block_set, SIGHUP);
+    sigprocmask(SIG_BLOCK, &block_set, &orig_mask);
+
+    int loop_rc = run_overlay_event_loop(session, &orig_mask);
+
+    sigprocmask(SIG_SETMASK, &orig_mask, NULL);
+    sigaction(SIGTERM, &old_term, NULL);
+    sigaction(SIGINT, &old_int, NULL);
+    sigaction(SIGHUP, &old_hup, NULL);
+
+    if (loop_rc < 0) {
+        session->result = OVERLAY_FAILED;
     }
 
     destroy_freeze_surfaces(session);
+    debug_log(session, "overlay exit result=%d ever_focus=%d kbd_focus=%d",
+              (int)session->result, session->ever_had_input_focus ? 1 : 0,
+              session->has_kbd_focus ? 1 : 0);
 
     if (session->result == OVERLAY_CONFIRMED && out_selection) {
         *out_selection = logical_rect_from_drag(session->drag_start_x, session->drag_start_y,

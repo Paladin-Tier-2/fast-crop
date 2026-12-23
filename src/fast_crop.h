@@ -14,7 +14,9 @@
 #define BORDER_OUTER_COLOR_ARGB    0xFF101010U
 #define BORDER_FALLBACK_COLOR_ARGB 0xFFFFFFFFU
 
-#define MIN_SELECTION_LOGICAL_PX   2.0
+#define MIN_SELECTION_LOGICAL_PX    2.0
+#define OVERLAY_NO_FOCUS_TIMEOUT_MS 2000U
+#define OVERLAY_IDLE_TIMEOUT_MS     30000U
 
 // zlib level 1 prioritizes instant clipboard latency over file size.
 #define PNG_COMPRESSION_LEVEL 1
