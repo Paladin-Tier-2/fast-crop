@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "fast_crop.h"
 
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <png.h>
@@ -8,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static int min_int(int a, int b) { return a < b ? a : b; }
 static int max_int(int a, int b) { return a > b ? a : b; }
@@ -573,16 +576,120 @@ static int pipe_bgra_to_clipboard(const uint32_t *pixels,
     return 0;
 }
 
-int copy_image_to_clipboard(const MonitorImage *image) {
+static int write_bgra_to_path(const char *path,
+                              const uint32_t *pixels,
+                              uint32_t width,
+                              uint32_t height,
+                              uint32_t stride_pixels) {
+    if (strcmp(path, "-") == 0) {
+        return write_bgra_png_to_stream(stdout, pixels, width, height, stride_pixels) ? 1 : 0;
+    }
+
+    struct stat st;
+    bool exists = false;
+    if (stat(path, &st) == 0) {
+        exists = true;
+        if (S_ISDIR(st.st_mode)) {
+            fprintf(stderr, "fast-crop: output path is a directory: %s\n", path);
+            return 1;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            FILE *fp = fopen(path, "wb");
+            if (!fp) {
+                perror("fast-crop: open output PNG");
+                return 1;
+            }
+            int png_failed = write_bgra_png_to_stream(fp, pixels, width, height, stride_pixels);
+            int close_failed = fclose(fp) != 0;
+            if (png_failed || close_failed) {
+                fprintf(stderr, "fast-crop: failed to write PNG to %s\n", path);
+                return 1;
+            }
+            return 0;
+        }
+    } else if (errno != ENOENT) {
+        perror("fast-crop: stat output PNG");
+        return 1;
+    }
+
+    // Write via a sibling temp file and rename on success so a failed encode or
+    // full disk never truncates or deletes an existing file at `path`.
+    size_t path_len = strlen(path);
+    const char suffix[] = ".tmp.XXXXXX";
+    char *tmp_path = malloc(path_len + sizeof(suffix));
+    if (!tmp_path) {
+        perror("fast-crop: allocate temp output path");
+        return 1;
+    }
+    memcpy(tmp_path, path, path_len);
+    memcpy(tmp_path + path_len, suffix, sizeof(suffix));
+
+    int fd = mkstemp(tmp_path);
+    if (fd < 0) {
+        perror("fast-crop: create temp output PNG");
+        free(tmp_path);
+        return 1;
+    }
+
+    mode_t mode;
+    if (exists) {
+        mode = st.st_mode & 0777;
+    } else {
+        mode_t current_umask = umask(0);
+        umask(current_umask);
+        mode = 0666 & ~current_umask;
+    }
+    (void)fchmod(fd, mode);
+
+    FILE *fp = fdopen(fd, "wb");
+    if (!fp) {
+        perror("fast-crop: fdopen temp output PNG");
+        close(fd);
+        unlink(tmp_path);
+        free(tmp_path);
+        return 1;
+    }
+
+    int png_failed = write_bgra_png_to_stream(fp, pixels, width, height, stride_pixels);
+    int close_failed = fclose(fp) != 0;
+    if (png_failed || close_failed) {
+        unlink(tmp_path);
+        free(tmp_path);
+        fprintf(stderr, "fast-crop: failed to write PNG to %s\n", path);
+        return 1;
+    }
+    if (rename(tmp_path, path) != 0) {
+        perror("fast-crop: replace output PNG");
+        unlink(tmp_path);
+        free(tmp_path);
+        return 1;
+    }
+    free(tmp_path);
+    return 0;
+}
+
+static int emit_bgra_png(const uint32_t *pixels,
+                         uint32_t width,
+                         uint32_t height,
+                         uint32_t stride_pixels,
+                         const char *output_path) {
+    if (output_path) {
+        return write_bgra_to_path(output_path, pixels, width, height, stride_pixels);
+    }
+    return pipe_bgra_to_clipboard(pixels, width, height, stride_pixels);
+}
+
+int emit_image_png(const MonitorImage *image, const char *output_path) {
     if (!image || !image->pixels || image->width == 0 || image->height == 0) {
         return 1;
     }
-    return pipe_bgra_to_clipboard(image->pixels, image->width, image->height, image->width);
+    return emit_bgra_png(image->pixels, image->width, image->height, image->width, output_path);
 }
 
-int copy_selection_to_clipboard(const Monitor *monitors,
-                                size_t monitor_count,
-                                LogicalRect selection) {
+int emit_selection_png(const Monitor *monitors,
+                       size_t monitor_count,
+                       LogicalRect selection,
+                       const char *output_path) {
     size_t indices[MAX_MONITORS];
     PixelRect slices[MAX_MONITORS];
     size_t overlap_count = find_overlapping_monitors(monitors, monitor_count,
@@ -616,7 +723,7 @@ int copy_selection_to_clipboard(const Monitor *monitors,
         png_stride_pixels = png_width;
     }
 
-    int failed = pipe_bgra_to_clipboard(png_pixels, png_width, png_height, png_stride_pixels);
+    int failed = emit_bgra_png(png_pixels, png_width, png_height, png_stride_pixels, output_path);
     free(owned_canvas);
     return failed;
 }

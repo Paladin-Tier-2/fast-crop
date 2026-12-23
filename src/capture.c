@@ -333,8 +333,32 @@ int capture_all_monitors(Monitor *monitors, size_t monitor_count, uint32_t *out_
     return 0;
 }
 
-int capture_active_window(MonitorImage *out_image) {
+int capture_target(CaptureTarget target, const char *screen_name, MonitorImage *out_image) {
     if (!out_image) return 1;
+
+    const char *method = NULL;
+    const char *arg = NULL;
+    switch (target) {
+    case CAPTURE_ACTIVE_WINDOW:
+        method = "CaptureActiveWindow";
+        break;
+    case CAPTURE_ACTIVE_SCREEN:
+        method = "CaptureActiveScreen";
+        break;
+    case CAPTURE_NAMED_SCREEN:
+        if (!screen_name || screen_name[0] == '\0') {
+            fprintf(stderr, "fast-crop: --screen requires a non-empty output name\n");
+            return 1;
+        }
+        method = KWIN_METHOD_CAPTURE_SCREEN;
+        arg = screen_name;
+        break;
+    case CAPTURE_WORKSPACE:
+        method = "CaptureWorkspace";
+        break;
+    default:
+        return 1;
+    }
 
     sd_bus *bus = NULL;
     int status = sd_bus_default_user(&bus);
@@ -344,7 +368,7 @@ int capture_active_window(MonitorImage *out_image) {
     }
 
     PendingCapture pending;
-    int rc = start_capture_call(bus, "CaptureActiveWindow", NULL, &pending);
+    int rc = start_capture_call(bus, method, arg, &pending);
     sd_bus_unref(bus);
     if (rc != 0) return 1;
 

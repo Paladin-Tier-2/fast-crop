@@ -4,21 +4,83 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef enum {
+    MODE_INTERACTIVE = 0,
+    MODE_CAPTURE     = 1
+} AppMode;
+
+typedef struct {
+    AppMode mode;
+    CaptureTarget target;
+    const char *screen_name;
+    const char *output_path;
+} CliOptions;
+
+static void print_usage(void) {
+    fprintf(stderr,
+            "usage: fast-crop [--window|-w | --screen|-s [NAME] | --workspace|-a] "
+            "[--output|-o PATH|-]\n");
+}
+
+static bool set_capture_mode(CliOptions *opts, CaptureTarget target, const char *screen_name) {
+    if (opts->mode == MODE_CAPTURE) {
+        print_usage();
+        return false;
+    }
+    opts->mode = MODE_CAPTURE;
+    opts->target = target;
+    opts->screen_name = screen_name;
+    return true;
+}
+
+static bool parse_cli(int argc, char **argv, CliOptions *opts) {
+    *opts = (CliOptions){ .mode = MODE_INTERACTIVE };
+
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+        if (strcmp(arg, "--window") == 0 || strcmp(arg, "-w") == 0) {
+            if (!set_capture_mode(opts, CAPTURE_ACTIVE_WINDOW, NULL)) return false;
+        } else if (strcmp(arg, "--workspace") == 0 || strcmp(arg, "-a") == 0) {
+            if (!set_capture_mode(opts, CAPTURE_WORKSPACE, NULL)) return false;
+        } else if (strcmp(arg, "--screen") == 0 || strcmp(arg, "-s") == 0) {
+            if (i + 1 < argc && argv[i + 1][0] == '\0') {
+                fprintf(stderr, "fast-crop: --screen requires a non-empty output name\n");
+                return false;
+            }
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                if (!set_capture_mode(opts, CAPTURE_NAMED_SCREEN, argv[++i])) return false;
+            } else {
+                if (!set_capture_mode(opts, CAPTURE_ACTIVE_SCREEN, NULL)) return false;
+            }
+        } else if (strcmp(arg, "--output") == 0 || strcmp(arg, "-o") == 0) {
+            if (opts->output_path || i + 1 >= argc || argv[i + 1][0] == '\0') {
+                print_usage();
+                return false;
+            }
+            opts->output_path = argv[++i];
+        } else {
+            print_usage();
+            return false;
+        }
+    }
+    return true;
+}
+
 static void free_all_monitor_images(Monitor *monitors, size_t count) {
     for (size_t i = 0; i < count; i++) {
         free_monitor_image(&monitors[i].image);
     }
 }
 
-static int run_active_window_mode(void) {
+static int run_non_interactive_mode(const CliOptions *opts) {
     MonitorImage image = {0};
-    if (capture_active_window(&image) != 0) {
+    if (capture_target(opts->target, opts->screen_name, &image) != 0) {
         return EXIT_FAILURE;
     }
 
-    int copy_failed = copy_image_to_clipboard(&image);
+    int emit_failed = emit_image_png(&image, opts->output_path);
     free_monitor_image(&image);
-    return copy_failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    return emit_failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 // Pipeline order guarantees zero overlay artifacts and instant unfreeze:
@@ -26,14 +88,14 @@ static int run_active_window_mode(void) {
 //   2. Snapshot every monitor via KWin BEFORE drawing any surface.
 //   3. Freeze all monitors, let the user drag, then immediately destroy & flush
 //      the overlay surfaces before returning so the desktop unfreezes while
-//      PNG encoding and wl-copy run.
+//      PNG encoding and output run.
 int main(int argc, char **argv) {
-    if (argc == 2 && (strcmp(argv[1], "--window") == 0 || strcmp(argv[1], "-w") == 0)) {
-        return run_active_window_mode();
-    }
-    if (argc != 1) {
-        fprintf(stderr, "usage: fast-crop [--window|-w]\n");
+    CliOptions opts;
+    if (!parse_cli(argc, argv, &opts)) {
         return EXIT_FAILURE;
+    }
+    if (opts.mode == MODE_CAPTURE) {
+        return run_non_interactive_mode(&opts);
     }
 
     OverlaySession *overlay = NULL;
@@ -65,7 +127,7 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
-    int copy_failed = copy_selection_to_clipboard(monitors, monitor_count, selection);
+    int emit_failed = emit_selection_png(monitors, monitor_count, selection, opts.output_path);
     free_all_monitor_images(monitors, monitor_count);
-    return copy_failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    return emit_failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

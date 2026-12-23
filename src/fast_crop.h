@@ -121,8 +121,15 @@ OverlayResult overlay_freeze_and_select(OverlaySession *session,
                                         LogicalRect *out_selection);
 void overlay_disconnect(OverlaySession *session);
 
+typedef enum {
+    CAPTURE_ACTIVE_WINDOW = 0,
+    CAPTURE_ACTIVE_SCREEN = 1,
+    CAPTURE_NAMED_SCREEN  = 2,
+    CAPTURE_WORKSPACE     = 3
+} CaptureTarget;
+
 int capture_all_monitors(Monitor *monitors, size_t monitor_count, uint32_t *out_accent_color);
-int capture_active_window(MonitorImage *out_image);
+int capture_target(CaptureTarget target, const char *screen_name, MonitorImage *out_image);
 
 int convert_raw_capture_to_monitor_image(const RawCapture *raw, MonitorImage *out_image);
 void free_monitor_image(MonitorImage *image);
@@ -146,9 +153,10 @@ void update_display_buffer(uint32_t *display_pixels,
                            PixelRect *out_next_drawn_bounds,
                            PixelRect *out_damage);
 
-int copy_image_to_clipboard(const MonitorImage *image);
-int copy_selection_to_clipboard(const Monitor *monitors,
-                                size_t monitor_count,
-                                LogicalRect selection);
+int emit_image_png(const MonitorImage *image, const char *output_path);
+int emit_selection_png(const Monitor *monitors,
+                       size_t monitor_count,
+                       LogicalRect selection,
+                       const char *output_path);
 
 #endif
