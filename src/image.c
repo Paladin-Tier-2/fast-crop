@@ -1,7 +1,10 @@
 #define _GNU_SOURCE
 #include "fast_crop.h"
 
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <math.h>
 #include <png.h>
@@ -9,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -519,11 +523,48 @@ static int crop_selection_to_bgra(const Monitor *monitors,
     return 0;
 }
 
-static int write_bgra_png_to_stream(FILE *output,
-                                    const uint32_t *pixels,
-                                    uint32_t width,
-                                    uint32_t height,
-                                    uint32_t row_stride_pixels) {
+typedef struct {
+    uint8_t *data;
+    size_t size;
+    size_t capacity;
+} PngMemoryBuffer;
+
+static void png_mem_write(png_structp png_ptr, png_bytep src, png_size_t len) {
+    PngMemoryBuffer *buf = png_get_io_ptr(png_ptr);
+    if (len > SIZE_MAX - buf->size) {
+        png_error(png_ptr, "PNG buffer size overflow");
+    }
+    size_t needed = buf->size + len;
+    if (needed > buf->capacity) {
+        size_t next_cap = buf->capacity ? buf->capacity : SAVE_PNG_INITIAL_CAPACITY;
+        while (next_cap < needed) {
+            if (next_cap > SIZE_MAX / 2U) {
+                next_cap = needed;
+                break;
+            }
+            next_cap *= 2U;
+        }
+        uint8_t *grown = realloc(buf->data, next_cap);
+        if (!grown) {
+            png_error(png_ptr, "out of memory growing PNG buffer");
+        }
+        buf->data = grown;
+        buf->capacity = next_cap;
+    }
+    memcpy(buf->data + buf->size, src, len);
+    buf->size = needed;
+}
+
+static void png_mem_flush(png_structp png_ptr) {
+    (void)png_ptr;
+}
+
+static int encode_bgra_png(FILE *stream,
+                           PngMemoryBuffer *mem,
+                           const uint32_t *pixels,
+                           uint32_t width,
+                           uint32_t height,
+                           uint32_t row_stride_pixels) {
     png_structp png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
     if (!png_ptr) return 1;
 
@@ -537,7 +578,11 @@ static int write_bgra_png_to_stream(FILE *output,
         return 1;
     }
 
-    png_init_io(png_ptr, output);
+    if (mem) {
+        png_set_write_fn(png_ptr, mem, png_mem_write, png_mem_flush);
+    } else {
+        png_init_io(png_ptr, stream);
+    }
     png_set_compression_level(png_ptr, PNG_COMPRESSION_LEVEL);
     png_set_sRGB_gAMA_and_cHRM(png_ptr, info_ptr, PNG_sRGB_INTENT_PERCEPTUAL);
     png_set_IHDR(png_ptr, info_ptr, width, height, 8,
@@ -553,7 +598,15 @@ static int write_bgra_png_to_stream(FILE *output,
 
     png_write_end(png_ptr, NULL);
     png_destroy_write_struct(&png_ptr, &info_ptr);
-    return fflush(output) != 0;
+    return stream ? (fflush(stream) != 0) : 0;
+}
+
+static int write_bgra_png_to_stream(FILE *output,
+                                    const uint32_t *pixels,
+                                    uint32_t width,
+                                    uint32_t height,
+                                    uint32_t row_stride_pixels) {
+    return encode_bgra_png(output, NULL, pixels, width, height, row_stride_pixels);
 }
 
 static int pipe_bgra_to_clipboard(const uint32_t *pixels,
@@ -574,6 +627,280 @@ static int pipe_bgra_to_clipboard(const uint32_t *pixels,
         return 1;
     }
     return 0;
+}
+
+static int pipe_png_buffer_to_clipboard(const uint8_t *data, size_t size) {
+    signal(SIGPIPE, SIG_IGN);
+    FILE *clipboard = popen(CLIPBOARD_COMMAND, "w");
+    if (!clipboard) {
+        perror("fast-crop: start clipboard command");
+        return 1;
+    }
+
+    size_t written = fwrite(data, 1, size, clipboard);
+    int flush_failed = fflush(clipboard) != 0;
+    int copy_status = pclose(clipboard);
+    if (written != size || flush_failed || copy_status != 0) {
+        fprintf(stderr, "fast-crop: clipboard copy failed\n");
+        return 1;
+    }
+    return 0;
+}
+
+static char *join_dir_and_name(const char *dir, const char *name) {
+    size_t dir_len = strlen(dir);
+    while (dir_len > 1 && dir[dir_len - 1] == '/') {
+        dir_len--;
+    }
+    bool need_slash = !(dir_len == 1 && dir[0] == '/');
+    size_t name_len = strlen(name);
+    char *joined = malloc(dir_len + (need_slash ? 1U : 0U) + name_len + 1U);
+    if (!joined) return NULL;
+
+    memcpy(joined, dir, dir_len);
+    size_t pos = dir_len;
+    if (need_slash) joined[pos++] = '/';
+    memcpy(joined + pos, name, name_len + 1U);
+    return joined;
+}
+
+static int write_all(int fd, const uint8_t *data, size_t size) {
+    size_t written = 0;
+    while (written < size) {
+        ssize_t chunk = write(fd, data + written, size - written);
+        if (chunk < 0 && errno == EINTR) continue;
+        if (chunk <= 0) return -1;
+        written += (size_t)chunk;
+    }
+    return 0;
+}
+
+// Match ^[0-9]+_.*\.png$ without regex allocations so both raw and renamed
+// captures advance the sequence counter reliably.
+static bool parse_seq_png_name(const char *name, uint64_t *out_seq) {
+    if (!name || name[0] < '0' || name[0] > '9') return false;
+
+    const char *p = name;
+    uint64_t val = 0;
+    while (*p >= '0' && *p <= '9') {
+        uint64_t digit = (uint64_t)(*p - '0');
+        if (val > (UINT64_MAX - digit) / 10ULL) return false;
+        val = val * 10ULL + digit;
+        p++;
+    }
+    if (*p != '_') return false;
+
+    size_t rest_len = strlen(p + 1);
+    if (rest_len < 4U || strcmp(p + 1 + rest_len - 4U, ".png") != 0) return false;
+    *out_seq = val;
+    return true;
+}
+
+static int open_save_lock(void) {
+    const char *xdg_runtime = getenv("XDG_RUNTIME_DIR");
+    char *lock_dir = NULL;
+    if (xdg_runtime && xdg_runtime[0] != '\0') {
+        lock_dir = join_dir_and_name(xdg_runtime, SAVE_RUNTIME_SUBDIR);
+    } else {
+        int needed = snprintf(NULL, 0, "/tmp/fast-crop-%lu", (unsigned long)getuid());
+        if (needed < 0) return -1;
+        lock_dir = malloc((size_t)needed + 1U);
+        if (lock_dir) {
+            snprintf(lock_dir, (size_t)needed + 1U, "/tmp/fast-crop-%lu", (unsigned long)getuid());
+        }
+    }
+    if (!lock_dir) {
+        perror("fast-crop: allocate runtime lock directory");
+        return -1;
+    }
+
+    if (mkdir(lock_dir, 0700) != 0 && errno != EEXIST) {
+        perror("fast-crop: create runtime lock directory");
+        free(lock_dir);
+        return -1;
+    }
+
+    struct stat st;
+    if (stat(lock_dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) {
+        fprintf(stderr, "fast-crop: unsafe runtime lock directory: %s\n", lock_dir);
+        free(lock_dir);
+        return -1;
+    }
+
+    char *lock_path = join_dir_and_name(lock_dir, SAVE_LOCK_FILENAME);
+    free(lock_dir);
+    if (!lock_path) {
+        perror("fast-crop: allocate save lock path");
+        return -1;
+    }
+
+    int lock_fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    free(lock_path);
+    if (lock_fd < 0) {
+        perror("fast-crop: open save lock");
+        return -1;
+    }
+
+    while (flock(lock_fd, LOCK_EX) != 0) {
+        if (errno == EINTR) continue;
+        perror("fast-crop: acquire save lock");
+        close(lock_fd);
+        return -1;
+    }
+    return lock_fd;
+}
+
+static int next_save_sequence(const char *save_dir, uint64_t *out_next) {
+    DIR *dir = opendir(save_dir);
+    if (!dir) {
+        perror("fast-crop: open save directory");
+        return 1;
+    }
+
+    bool found = false;
+    uint64_t max_seq = 0;
+    errno = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        uint64_t seq = 0;
+        if (parse_seq_png_name(entry->d_name, &seq) && (!found || seq > max_seq)) {
+            found = true;
+            max_seq = seq;
+        }
+    }
+    int scan_err = errno;
+    closedir(dir);
+    if (scan_err != 0) {
+        errno = scan_err;
+        perror("fast-crop: scan save directory");
+        return 1;
+    }
+    if (found && max_seq == UINT64_MAX) {
+        fprintf(stderr, "fast-crop: save sequence overflow\n");
+        return 1;
+    }
+    *out_next = found ? (max_seq + 1ULL) : 1ULL;
+    return 0;
+}
+
+static int save_png_buffer_to_dir(const PngMemoryBuffer *buf,
+                                  const char *save_dir,
+                                  char **out_final_path) {
+    *out_final_path = NULL;
+
+    struct stat dir_st;
+    if (stat(save_dir, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
+        fprintf(stderr, "fast-crop: save directory does not exist: %s\n", save_dir);
+        return 1;
+    }
+
+    char tmp_name[64];
+    snprintf(tmp_name, sizeof(tmp_name), ".tmp.%lu.png", (unsigned long)getpid());
+    char *tmp_path = join_dir_and_name(save_dir, tmp_name);
+    if (!tmp_path) {
+        perror("fast-crop: allocate save temp path");
+        return 1;
+    }
+
+    int tmp_fd = open(tmp_path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
+    if (tmp_fd < 0) {
+        perror("fast-crop: create save temp PNG");
+        free(tmp_path);
+        return 1;
+    }
+
+    int write_failed = write_all(tmp_fd, buf->data, buf->size) != 0;
+    int close_failed = close(tmp_fd) != 0;
+    if (write_failed || close_failed) {
+        perror("fast-crop: write save temp PNG");
+        unlink(tmp_path);
+        free(tmp_path);
+        return 1;
+    }
+
+    int lock_fd = open_save_lock();
+    if (lock_fd < 0) {
+        unlink(tmp_path);
+        free(tmp_path);
+        return 1;
+    }
+
+    uint64_t next_seq = 0;
+    if (next_save_sequence(save_dir, &next_seq) != 0) {
+        flock(lock_fd, LOCK_UN);
+        close(lock_fd);
+        unlink(tmp_path);
+        free(tmp_path);
+        return 1;
+    }
+
+    char final_name[48];
+    snprintf(final_name, sizeof(final_name), "%03" PRIu64 "_raw.png", next_seq);
+    char *final_path = join_dir_and_name(save_dir, final_name);
+    if (!final_path) {
+        perror("fast-crop: allocate final PNG path");
+        flock(lock_fd, LOCK_UN);
+        close(lock_fd);
+        unlink(tmp_path);
+        free(tmp_path);
+        return 1;
+    }
+
+    struct stat existing;
+    if (lstat(final_path, &existing) == 0 || errno != ENOENT) {
+        fprintf(stderr, "fast-crop: refusing to overwrite target: %s\n", final_path);
+        free(final_path);
+        flock(lock_fd, LOCK_UN);
+        close(lock_fd);
+        unlink(tmp_path);
+        free(tmp_path);
+        return 1;
+    }
+
+    if (rename(tmp_path, final_path) != 0) {
+        perror("fast-crop: rename temp PNG into place");
+        free(final_path);
+        flock(lock_fd, LOCK_UN);
+        close(lock_fd);
+        unlink(tmp_path);
+        free(tmp_path);
+        return 1;
+    }
+
+    flock(lock_fd, LOCK_UN);
+    close(lock_fd);
+    free(tmp_path);
+    *out_final_path = final_path;
+    return 0;
+}
+
+static int save_and_copy_bgra(const uint32_t *pixels,
+                              uint32_t width,
+                              uint32_t height,
+                              uint32_t stride_pixels,
+                              const char *save_dir,
+                              bool print_path) {
+    PngMemoryBuffer mem = {0};
+    if (encode_bgra_png(NULL, &mem, pixels, width, height, stride_pixels) != 0) {
+        free(mem.data);
+        fprintf(stderr, "fast-crop: PNG encoding failed\n");
+        return 1;
+    }
+
+    char *saved_path = NULL;
+    if (save_png_buffer_to_dir(&mem, save_dir, &saved_path) != 0) {
+        free(mem.data);
+        return 1;
+    }
+
+    int copy_failed = pipe_png_buffer_to_clipboard(mem.data, mem.size);
+    free(mem.data);
+    if (copy_failed == 0 && print_path) {
+        printf("%s\n", saved_path);
+        fflush(stdout);
+    }
+    free(saved_path);
+    return copy_failed;
 }
 
 static int write_bgra_to_path(const char *path,
@@ -672,24 +999,28 @@ static int emit_bgra_png(const uint32_t *pixels,
                          uint32_t width,
                          uint32_t height,
                          uint32_t stride_pixels,
-                         const char *output_path) {
-    if (output_path) {
-        return write_bgra_to_path(output_path, pixels, width, height, stride_pixels);
+                         const EmitOptions *opts) {
+    if (opts && opts->save_dir) {
+        return save_and_copy_bgra(pixels, width, height, stride_pixels,
+                                  opts->save_dir, opts->print_path);
+    }
+    if (opts && opts->output_path) {
+        return write_bgra_to_path(opts->output_path, pixels, width, height, stride_pixels);
     }
     return pipe_bgra_to_clipboard(pixels, width, height, stride_pixels);
 }
 
-int emit_image_png(const MonitorImage *image, const char *output_path) {
+int emit_image_png(const MonitorImage *image, const EmitOptions *opts) {
     if (!image || !image->pixels || image->width == 0 || image->height == 0) {
         return 1;
     }
-    return emit_bgra_png(image->pixels, image->width, image->height, image->width, output_path);
+    return emit_bgra_png(image->pixels, image->width, image->height, image->width, opts);
 }
 
 int emit_selection_png(const Monitor *monitors,
                        size_t monitor_count,
                        LogicalRect selection,
-                       const char *output_path) {
+                       const EmitOptions *opts) {
     size_t indices[MAX_MONITORS];
     PixelRect slices[MAX_MONITORS];
     size_t overlap_count = find_overlapping_monitors(monitors, monitor_count,
@@ -723,7 +1054,7 @@ int emit_selection_png(const Monitor *monitors,
         png_stride_pixels = png_width;
     }
 
-    int failed = emit_bgra_png(png_pixels, png_width, png_height, png_stride_pixels, output_path);
+    int failed = emit_bgra_png(png_pixels, png_width, png_height, png_stride_pixels, opts);
     free(owned_canvas);
     return failed;
 }

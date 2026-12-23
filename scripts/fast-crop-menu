@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BASE_DIR="${FAST_CROP_CAPTURES_DIR:-$HOME/Pictures/Captures}"
+if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+    STATE_DIR="$XDG_RUNTIME_DIR/fast-crop"
+else
+    STATE_DIR="/tmp/fast-crop-$(id -u)"
+fi
+STATE_FILE="$STATE_DIR/state"
+
+RAPID=0
+SESSION_DIR=""
+
+notify() {
+    command -v notify-send >/dev/null 2>&1 || return 0
+    notify-send -a "fast-crop" "$1" "${2:-}" >/dev/null 2>&1 || true
+}
+
+read_state() {
+    [[ -r "$STATE_FILE" ]] || return 0
+    local line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+            RAPID=*) RAPID="${line#RAPID=}" ;;
+            SESSION_DIR=*) SESSION_DIR="${line#SESSION_DIR=}" ;;
+        esac
+    done < "$STATE_FILE"
+}
+
+write_state() {
+    mkdir -p -m 700 "$STATE_DIR"
+    local tmp
+    tmp=$(mktemp "$STATE_DIR/.state.XXXXXX")
+    printf 'RAPID=%s\nSESSION_DIR=%s\n' "$1" "$2" > "$tmp"
+    mv -f -- "$tmp" "$STATE_FILE"
+}
+
+menu_theme() {
+    local lines="$1" width="$2" show_input="$3" msg_color="$4"
+    cat <<EOF
+* {
+    font:             "Inter 14";
+    background-color: transparent;
+    text-color:       #F8F8F2;
+}
+window {
+    background-color: #1b1e20;
+    border:           2px;
+    border-color:     #3daee9;
+    border-radius:    10px;
+    width:            ${width};
+    padding:          14px;
+}
+message {
+    border:           0px;
+    padding:          0px 4px 10px 4px;
+}
+textbox {
+    text-color:       ${msg_color};
+    horizontal-align: 0.5;
+}
+inputbar {
+    enabled:          ${show_input};
+    spacing:          8px;
+    padding:          0px 0px 10px 0px;
+}
+prompt {
+    text-color:       #3daee9;
+}
+entry {
+    background-color: #2b3b4a;
+    border:           1px;
+    border-color:     #3daee9;
+    border-radius:    6px;
+    padding:          6px 8px;
+    text-color:       #ffffff;
+}
+listview {
+    lines:            ${lines};
+    columns:          1;
+    spacing:          8px;
+    border:           0px;
+    scrollbar:        false;
+}
+element {
+    padding:          8px 12px;
+    border-radius:    8px;
+    border:           1px;
+    border-color:     transparent;
+}
+element-text {
+    vertical-align:   0.5;
+    horizontal-align: 0.5;
+    text-color:       inherit;
+}
+element normal.normal {
+    background-color: transparent;
+    text-color:       #d1d5db;
+}
+element alternate.normal {
+    background-color: transparent;
+    text-color:       #d1d5db;
+}
+element normal.active {
+    background-color: transparent;
+    text-color:       #5af78e;
+}
+element alternate.active {
+    background-color: transparent;
+    text-color:       #5af78e;
+}
+element selected.normal {
+    background-color: #2b3b4a;
+    border-color:     #3daee9;
+    text-color:       #ffffff;
+}
+element selected.active {
+    background-color: #2b3b4a;
+    border-color:     #3daee9;
+    text-color:       #5af78e;
+}
+EOF
+}
+
+select_folder() {
+    mkdir -p -- "$BASE_DIR"
+    mapfile -t folders < <(find "$BASE_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %f\n' | sort -rn | cut -d' ' -f2-)
+    local lines=${#folders[@]}
+    (( lines < 1 )) && lines=1
+    (( lines > 8 )) && lines=8
+
+    local theme
+    theme=$(menu_theme "$lines" "26%" "true" "#d1d5db")
+    pkill -x rofi 2>/dev/null || true
+
+    local picked
+    picked=$( { (( ${#folders[@]} > 0 )) && printf '%s\n' "${folders[@]}"; true; } | \
+        rofi -dmenu \
+        -theme-str "$theme" \
+        -mesg "Select or type session folder" \
+        -p "Folder" \
+        -format 's' \
+        -kb-accept-entry 'Return,KP_Enter' \
+        -kb-cancel 'Escape') || return 0
+
+    if [[ -z "${picked//[[:space:]]/}" || "$picked" == */* || "$picked" == *..* || "$picked" =~ ^\.+$ ]]; then
+        notify "Invalid folder name" "Avoid empty, '/', '..', or dot-only names"
+        exit 1
+    fi
+
+    local target="$BASE_DIR/$picked"
+    mkdir -p -- "$target"
+    write_state 1 "$target"
+    notify "Rapid: ON" "$picked"
+}
+
+read_state
+
+if [[ "$RAPID" == "1" && -n "$SESSION_DIR" && -d "$SESSION_DIR" ]]; then
+    header="Rapid: ON ($(basename -- "$SESSION_DIR"))"
+    header_color="#5af78e"
+    toggle_label="Turn Rapid Capture OFF"
+    rofi_active_args=(-a 0)
+else
+    RAPID=0
+    header="Rapid: OFF"
+    header_color="#d1d5db"
+    toggle_label="Turn Rapid Capture ON"
+    rofi_active_args=()
+fi
+
+actions=("$toggle_label" "Select / Create Folder")
+if [[ -n "$SESSION_DIR" && -d "$SESSION_DIR" ]]; then
+    actions+=("Open Session Folder")
+fi
+
+theme=$(menu_theme "${#actions[@]}" "24%" "false" "$header_color")
+pkill -x rofi 2>/dev/null || true
+
+choice=$(printf '%s\n' "${actions[@]}" | \
+    rofi -dmenu \
+    -theme-str "$theme" \
+    -mesg "$header" \
+    -p "" \
+    ${rofi_active_args[@]+"${rofi_active_args[@]}"} \
+    -format 's' \
+    -no-custom \
+    -kb-row-up 'Up,w,W,k,K' \
+    -kb-row-down 'Down,s,S,j,J' \
+    -kb-accept-entry 'Return,KP_Enter' \
+    -kb-cancel 'Escape') || exit 0
+
+case "$choice" in
+    "Turn Rapid Capture OFF")
+        write_state 0 "$SESSION_DIR"
+        notify "Rapid: OFF" ""
+        ;;
+    "Turn Rapid Capture ON")
+        if [[ -n "$SESSION_DIR" && -d "$SESSION_DIR" ]]; then
+            write_state 1 "$SESSION_DIR"
+            notify "Rapid: ON" "$(basename -- "$SESSION_DIR")"
+        else
+            select_folder
+        fi
+        ;;
+    "Select / Create Folder")
+        select_folder
+        ;;
+    "Open Session Folder")
+        xdg-open "$SESSION_DIR" >/dev/null 2>&1 &
+        disown
+        ;;
+esac

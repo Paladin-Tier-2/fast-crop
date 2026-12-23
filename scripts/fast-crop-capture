@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+
+if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    STATE_FILE="$XDG_RUNTIME_DIR/fast-crop/state"
+else
+    STATE_FILE="/tmp/fast-crop-$(id -u)/state"
+fi
+
+BIN="${FAST_CROP_BIN:-fast-crop}"
+RAPID=0
+SESSION_DIR=""
+
+if [ -r "$STATE_FILE" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            RAPID=*) RAPID="${line#RAPID=}" ;;
+            SESSION_DIR=*) SESSION_DIR="${line#SESSION_DIR=}" ;;
+        esac
+    done < "$STATE_FILE"
+fi
+
+if [ "$RAPID" = "1" ] && [ -n "$SESSION_DIR" ] && [ -d "$SESSION_DIR" ]; then
+    exec "$BIN" --save-dir "$SESSION_DIR" "$@"
+fi
+exec "$BIN" "$@"

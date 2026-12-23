@@ -13,13 +13,13 @@ typedef struct {
     AppMode mode;
     CaptureTarget target;
     const char *screen_name;
-    const char *output_path;
+    EmitOptions emit;
 } CliOptions;
 
 static void print_usage(void) {
     fprintf(stderr,
             "usage: fast-crop [--window|-w | --screen|-s [NAME] | --workspace|-a] "
-            "[--output|-o PATH|-]\n");
+            "[--output|-o PATH|- | --save-dir DIR [--print-path]]\n");
 }
 
 static bool set_capture_mode(CliOptions *opts, CaptureTarget target, const char *screen_name) {
@@ -53,15 +53,32 @@ static bool parse_cli(int argc, char **argv, CliOptions *opts) {
                 if (!set_capture_mode(opts, CAPTURE_ACTIVE_SCREEN, NULL)) return false;
             }
         } else if (strcmp(arg, "--output") == 0 || strcmp(arg, "-o") == 0) {
-            if (opts->output_path || i + 1 >= argc || argv[i + 1][0] == '\0') {
+            if (opts->emit.output_path || i + 1 >= argc || argv[i + 1][0] == '\0') {
                 print_usage();
                 return false;
             }
-            opts->output_path = argv[++i];
+            opts->emit.output_path = argv[++i];
+        } else if (strcmp(arg, "--save-dir") == 0) {
+            if (opts->emit.save_dir || i + 1 >= argc || argv[i + 1][0] == '\0') {
+                print_usage();
+                return false;
+            }
+            opts->emit.save_dir = argv[++i];
+        } else if (strcmp(arg, "--print-path") == 0) {
+            opts->emit.print_path = true;
         } else {
             print_usage();
             return false;
         }
+    }
+
+    if (opts->emit.output_path && opts->emit.save_dir) {
+        print_usage();
+        return false;
+    }
+    if (opts->emit.print_path && !opts->emit.save_dir) {
+        print_usage();
+        return false;
     }
     return true;
 }
@@ -78,7 +95,7 @@ static int run_non_interactive_mode(const CliOptions *opts) {
         return EXIT_FAILURE;
     }
 
-    int emit_failed = emit_image_png(&image, opts->output_path);
+    int emit_failed = emit_image_png(&image, &opts->emit);
     free_monitor_image(&image);
     return emit_failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
@@ -127,7 +144,7 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
-    int emit_failed = emit_selection_png(monitors, monitor_count, selection, opts.output_path);
+    int emit_failed = emit_selection_png(monitors, monitor_count, selection, &opts.emit);
     free_all_monitor_images(monitors, monitor_count);
     return emit_failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

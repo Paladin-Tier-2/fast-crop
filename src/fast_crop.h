@@ -21,9 +21,12 @@
 // zlib level 1 prioritizes instant clipboard latency over file size.
 #define PNG_COMPRESSION_LEVEL 1
 
-#define CLIPBOARD_COMMAND     "wl-copy --type image/png"
-#define CURSOR_NAME           "crosshair"
-#define CURSOR_SIZE           24
+#define CLIPBOARD_COMMAND          "wl-copy --type image/png"
+#define CURSOR_NAME                "crosshair"
+#define CURSOR_SIZE                24
+#define SAVE_RUNTIME_SUBDIR        "fast-crop"
+#define SAVE_LOCK_FILENAME         "save.lock"
+#define SAVE_PNG_INITIAL_CAPACITY  (256U * 1024U)
 
 // Fixed limits and protocol identifiers.
 #define MAX_MONITORS               16U
@@ -153,10 +156,16 @@ void update_display_buffer(uint32_t *display_pixels,
                            PixelRect *out_next_drawn_bounds,
                            PixelRect *out_damage);
 
-int emit_image_png(const MonitorImage *image, const char *output_path);
+typedef struct {
+    const char *output_path;
+    const char *save_dir;
+    bool print_path;
+} EmitOptions;
+
+int emit_image_png(const MonitorImage *image, const EmitOptions *opts);
 int emit_selection_png(const Monitor *monitors,
                        size_t monitor_count,
                        LogicalRect selection,
-                       const char *output_path);
+                       const EmitOptions *opts);
 
 #endif
