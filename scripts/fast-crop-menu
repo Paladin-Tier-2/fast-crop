@@ -63,6 +63,14 @@ SVG
 
 menu_theme() {
     local lines="$1" width="$2" show_input="$3"
+    local show_list="true" box_spacing="10px"
+    if (( lines == 0 )); then
+        show_list="false"
+        box_spacing="0px"
+        lines=1
+    elif [[ "$show_input" == "false" ]]; then
+        box_spacing="0px"
+    fi
     cat <<EOF
 * {
     font:             "Inter 14";
@@ -80,7 +88,7 @@ window {
 mainbox {
     border:           0px;
     padding:          0px;
-    spacing:          10px;
+    spacing:          ${box_spacing};
     background-color: transparent;
 }
 inputbar {
@@ -101,12 +109,15 @@ entry {
     placeholder-color:#9ca3af;
 }
 listview {
+    enabled:          ${show_list};
     lines:            ${lines};
     columns:          1;
     spacing:          8px;
     border:           0px;
     padding:          0px;
     scrollbar:        false;
+    dynamic:          true;
+    fixed-height:     false;
 }
 element {
     orientation:      horizontal;
@@ -159,7 +170,6 @@ select_folder() {
     mkdir -p -- "$BASE_DIR"
     mapfile -t folders < <(find "$BASE_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %f\n' | sort -rn | cut -d' ' -f2-)
     local lines=${#folders[@]}
-    (( lines < 1 )) && lines=1
     (( lines > 8 )) && lines=8
 
     local theme
