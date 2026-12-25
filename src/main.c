@@ -1,4 +1,9 @@
+#define _POSIX_C_SOURCE 200809L
 #include "fast_crop.h"
+
+#include <limits.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +36,31 @@ static bool set_capture_mode(CliOptions *opts, CaptureTarget target, const char 
     opts->target = target;
     opts->screen_name = screen_name;
     return true;
+}
+
+static const char *rapid_session_dir(void) {
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    char path[PATH_MAX];
+    int len = runtime && *runtime
+        ? snprintf(path, sizeof(path), "%s/fast-crop/state", runtime)
+        : snprintf(path, sizeof(path), "/tmp/fast-crop-%lu/state", (unsigned long)getuid());
+    if (len < 0 || (size_t)len >= sizeof(path)) return NULL;
+
+    FILE *state = fopen(path, "r");
+    if (!state) return NULL;
+
+    static char line[PATH_MAX + sizeof("SESSION_DIR=")];
+    const char prefix[] = "SESSION_DIR=";
+    bool valid = fgets(line, sizeof(line), state) && strcmp(line, "RAPID=1\n") == 0
+        && fgets(line, sizeof(line), state)
+        && strncmp(line, prefix, sizeof(prefix) - 1) == 0;
+    fclose(state);
+    if (!valid) return NULL;
+
+    char *dir = line + sizeof(prefix) - 1;
+    dir[strcspn(dir, "\n")] = '\0';
+    struct stat st;
+    return stat(dir, &st) == 0 && S_ISDIR(st.st_mode) ? dir : NULL;
 }
 
 static bool parse_cli(int argc, char **argv, CliOptions *opts) {
@@ -75,6 +105,9 @@ static bool parse_cli(int argc, char **argv, CliOptions *opts) {
     if (opts->emit.output_path && opts->emit.save_dir) {
         print_usage();
         return false;
+    }
+    if (!opts->emit.output_path && !opts->emit.save_dir) {
+        opts->emit.save_dir = rapid_session_dir();
     }
     if (opts->emit.print_path && !opts->emit.save_dir) {
         print_usage();
